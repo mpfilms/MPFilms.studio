@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Prüft die Meta-Zugangsdaten aus .env, ohne etwas zu posten (nur Lesezugriffe).
+"""Prüft die Zugangsdaten (.env oder GitHub-Secrets), ohne etwas zu posten (nur Lesezugriffe).
 
     python3 scripts/meta_check.py
 
 Gibt nie einen Token aus. Nur Standardbibliothek.
 """
 import json
+import os
 import re
 import sys
 import urllib.error
@@ -16,21 +17,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = "v25.0"
 GRAPH = f"https://graph.facebook.com/{VERSION}"
+KONTO = "mpfilms.studio"
 NEEDED = ["pages_manage_posts", "pages_read_engagement", "pages_show_list",
           "instagram_basic", "instagram_content_publish"]
 
 
 def load_env():
+    """Aus .env (Mac) oder aus den GitHub-Secrets (Umgebungsvariablen)."""
     env = {}
-    for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines():
-        m = re.match(r"^([A-Z_][A-Z0-9_]*)=(.*)$", line.strip())
-        if m:
-            env[m.group(1)] = m.group(2).strip()
+    if (ROOT / ".env").exists():
+        for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^([A-Z_][A-Z0-9_]*)=(.*)$", line.strip())
+            if m:
+                env[m.group(1)] = m.group(2).strip().strip("\"'")
+    for k in ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_BUCKET", "IG_USER_ID", "FB_PAGE_ID", "META_SYSTEM_TOKEN"):
+        if os.environ.get(k) and not env.get(k):
+            env[k] = os.environ[k].strip()
     return env
 
 
 ENV = load_env()
 SECRETS = [v for k, v in ENV.items() if v and ("TOKEN" in k or "SECRET" in k or "KEY" in k)]
+
+
+# Für später (Kommentare, Nachrichten, Statistik): fehlen sie, ist das nur ein Hinweis
+SPAETER = ["instagram_manage_comments", "instagram_manage_messages", "instagram_manage_insights",
+           "pages_messaging", "pages_manage_metadata"]
 
 
 def redact(text):
@@ -60,7 +72,10 @@ def main():
     page_id, ig_id = ENV.get("FB_PAGE_ID", ""), ENV.get("IG_USER_ID", "")
     problems = []
     if not token:
-        sys.exit("META_SYSTEM_TOKEN fehlt in .env")
+        sys.exit("META_SYSTEM_TOKEN fehlt")
+    for k in ("IG_USER_ID", "FB_PAGE_ID", "SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_BUCKET"):
+        if not ENV.get(k):
+            problems.append(f"{k} fehlt")
 
     print("1) Token prüfen")
     d, err = get("debug_token", token, input_token=token)
@@ -75,6 +90,8 @@ def main():
         scopes = set(info.get("scopes", []))
         missing = [s for s in NEEDED if s not in scopes]
         print("   fehlende Berechtigungen:", ", ".join(missing) or "keine")
+        spaeter = [s for s in SPAETER if s not in scopes]
+        print("   für spätere Automationen fehlt noch:", ", ".join(spaeter) or "nichts")
         if not valid:
             problems.append("Token ungültig")
         if missing:
@@ -88,11 +105,13 @@ def main():
     else:
         print("   Seite:", d.get("name"), "| Seiten-Token erhalten:", bool(d.get("access_token")))
         linked = (d.get("instagram_business_account") or {}).get("id")
-        print("   mit Seite verknüpfter Instagram-Account:", linked or "keiner")
+        print("   mit Seite verknüpfter Instagram-Account:", "ja" if linked else "keiner")
+        if not linked:
+            problems.append("Kein Instagram-Account mit der Facebook-Seite verknüpft")
         if not d.get("access_token"):
             problems.append("Kein Seiten-Token (Systemnutzer braucht volle Kontrolle über die Seite)")
         if linked and linked != ig_id:
-            problems.append(f"IG_USER_ID ({ig_id}) weicht vom verknüpften Account ({linked}) ab")
+            problems.append("IG_USER_ID ist nicht der mit der Seite verknüpfte Account")
 
     print("3) Instagram-Account lesen")
     d, err = get(ig_id, token, fields="username,name")
@@ -101,6 +120,18 @@ def main():
         problems.append("Instagram-Account nicht lesbar (dem Systemnutzer zuweisen?)")
     else:
         print("   Account: @" + str(d.get("username")))
+        if d.get("username") != KONTO:
+            problems.append(f"Falscher Account: @{d.get('username')} statt @{KONTO}")
+
+    if all(ENV.get(k) for k in ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_BUCKET")):
+        print("4) Supabase lesen")
+        import warteschlange
+        try:
+            warteschlange.Rest().call("GET", warteschlange.TABLE, params={"select": "id", "limit": "1"})
+            print("   Tabelle: ok")
+        except Exception as e:
+            print("   ✗", redact(str(e)))
+            problems.append("Supabase-Tabelle nicht lesbar")
 
     print()
     if problems:

@@ -1,5 +1,6 @@
 import datetime
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -55,7 +56,13 @@ class Basis(unittest.TestCase):
             def cleanup(s):
                 self.log.append("cleanup")
         publish.Storage = S
-        w.ENV.update({"IG_USER_ID": "ig", "FB_PAGE_ID": "pg", "META_SYSTEM_TOKEN": "tok"})
+        w.ENV.update({"IG_USER_ID": "ig", "FB_PAGE_ID": "pg", "META_SYSTEM_TOKEN": "tok",
+                      "SUPABASE_URL": "https://x", "SUPABASE_SECRET_KEY": "k", "SUPABASE_BUCKET": "b"})
+        self.orig_graph = publish.graph
+        self.username, self.verknuepft = "mpfilms.studio", "ig"
+        publish.graph = lambda *a, **k: {"username": self.username,
+                                           "instagram_business_account": {"id": self.verknuepft}}
+        self.addCleanup(setattr, publish, "graph", self.orig_graph)
         self.orig_rest = w.Rest
 
     def tearDown(self):
@@ -124,6 +131,47 @@ class RunTest(Basis):
         self.assertEqual(self.run_with(rows, "2026-11-19T05:50:00Z"), 1)
         self.assertEqual(rows[0]["status"], "error")
         self.assertEqual(self.log, [])
+
+
+    def test_falscher_kanal_wird_nie_bepostet(self):
+        for name, ig in (("zeit.reichtum", "ig"), ("mpfilms.studio", "andere")):
+            self.username, self.verknuepft = name, ig
+            rows = [self.row()]
+            with self.assertRaises(publish.Fehler):
+                self.run_with(rows, "2026-11-19T05:50:00Z")
+            self.assertEqual(rows[0]["status"], "pending")
+            self.assertEqual(self.log, [])
+
+    def test_ohne_zugangsdaten_kein_fehler(self):
+        w.ENV.pop("META_SYSTEM_TOKEN")
+        rows = [self.row()]
+        self.assertEqual(self.run_with(rows, "2026-11-19T05:50:00Z"), 0)
+        self.assertEqual(rows[0]["status"], "pending")
+        self.assertEqual(self.log, [])
+
+
+class OrdnerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_caption_regeln(self):
+        (self.tmp / "caption.txt").write_text("Videoproduktion in der Schweiz.\n", encoding="utf-8")
+        self.assertEqual(w.read_folder_caption(self.tmp), "Videoproduktion in der Schweiz.")
+        for schlecht in ("", "Text #basel", "gro\u00df"):
+            (self.tmp / "caption.txt").write_text(schlecht, encoding="utf-8")
+            with self.assertRaises(publish.Fehler):
+                w.read_folder_caption(self.tmp)
+
+    def test_karussell_reihenfolge(self):
+        from PIL import Image
+        for i in (1, 2, 10):
+            Image.new("RGB", (1080, 1350)).save(self.tmp / f"{i}.jpg")
+        kind, files, cover = w.prepare_folder(self.tmp, Path(tempfile.mkdtemp()))
+        self.assertEqual((kind, [f.name for f in files], cover), ("karussell", ["1.jpg", "2.jpg", "10.jpg"], None))
+
+    def test_leerer_ordner(self):
+        with self.assertRaises(publish.Fehler):
+            w.prepare_folder(self.tmp, self.tmp)
 
 
 class ZeitTest(unittest.TestCase):

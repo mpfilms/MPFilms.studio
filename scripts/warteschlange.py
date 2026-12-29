@@ -3,12 +3,13 @@
 
     python3 scripts/warteschlange.py add T04-R1 --at "2026-11-19 06:45"   # Dateien hochladen und für die Zeit einplanen (Zürcher Zeit)
     python3 scripts/warteschlange.py add-tag 2026-11-19                   # alle fertigen Posts dieses Kalendertags, Zeiten aus dem Plan
+    python3 scripts/warteschlange.py add-ordner PFAD --at "2027-01-05 11:30"  # Ordner mit reel.mp4 (+ titelbild.jpg) oder 1.jpg, 2.jpg … und caption.txt
     python3 scripts/warteschlange.py status                               # was ist geplant, was ist raus
     python3 scripts/warteschlange.py cancel T04-R1                        # Eintrag stornieren (Dateien werden gelöscht)
     python3 scripts/warteschlange.py run                                  # fällige Einträge veröffentlichen (das macht GitHub alle 10 Minuten)
 
 `add` lädt Bilder/Videos in den öffentlichen Supabase-Bucket (queue/<slot>/…) und legt eine Zeile in der Tabelle
-publish_queue an (sql/publish_queue.sql). `run` läuft in GitHub Actions (.github/workflows/publish.yml): holt fällige
+mpfilms_publish_queue an (sql/publish_queue.sql). `run` läuft in GitHub Actions (.github/workflows/publish.yml): holt fällige
 Zeilen, markiert sie atomar als „running“ (kein Doppelpost), veröffentlicht mit den Funktionen aus publish.py,
 löscht danach die Dateien. Fehler vor dem Posten werden bis zu 3 Mal wiederholt; schon veröffentlichte Ziele
 (Instagram/Facebook) werden bei einer Wiederholung übersprungen. Eingeplante Zeit älter als 12 Stunden = „verpasst“.
@@ -33,7 +34,8 @@ try:
 except Exception:  # pragma: no cover
     ZH = None
 
-TABLE = "publish_queue"
+TABLE = "mpfilms_publish_queue"  # eigene Tabelle: nie die Warteschlange eines anderen Kanals lesen
+KONTO = "mpfilms.studio"  # vor jedem Lauf geprüft, damit kein Post auf einem anderen Kanal landet
 MAX_VERSUCHE = 3
 VERPASST_STUNDEN = 12  # GitHub startet geplante Läufe oft Stunden zu spät; lieber verspätet posten als gar nicht
 
@@ -62,7 +64,7 @@ class Rest:
                 self.hdr = h
                 return json.loads(resp.decode("utf-8")) if resp else None
             last = (st, resp[:300].decode("utf-8", "replace"))
-        hint = " (Tabelle publish_queue angelegt? sql/publish_queue.sql im SQL Editor ausführen)" if last[0] in (404, 400) else ""
+        hint = " (Tabelle mpfilms_publish_queue angelegt? sql/publish_queue.sql im SQL Editor ausführen)" if last[0] in (404, 400) else ""
         raise Fehler(redact(f"Supabase-Tabelle: HTTP {last[0]} {last[1]}{hint}"))
 
 
@@ -129,15 +131,46 @@ def prepare(slot, tmp):
     return "karussell", [publish.to_jpeg(p, tmp)[0] for p in imgs], None
 
 
-def cmd_add(slot, at, targets, force=False):
+def read_folder_caption(d):
+    """caption.txt eines Ordners. Paminas Regeln für @mpfilms.studio: keine Hashtags, Schweizer Schreibweise."""
+    f = d / "caption.txt"
+    if not f.exists():
+        raise Fehler(f"{f.name} fehlt in {d.name}")
+    cap = f.read_text(encoding="utf-8").strip()
+    if not cap:
+        raise Fehler("caption.txt ist leer")
+    if len(cap) > 2200:
+        raise Fehler(f"Caption hat {len(cap)} Zeichen (Instagram-Maximum 2200)")
+    if re.search(r"(?<!\w)#\w", cap):
+        raise Fehler("Caption enthält Hashtags (bei @mpfilms.studio nicht erwünscht)")
+    if "ß" in cap:
+        raise Fehler("Caption enthält ein Eszett (Schweizer Schreibweise: ss)")
+    return cap
+
+
+def prepare_folder(d, tmp):
+    """Wie prepare(), aber für einen fertigen Ordner. Gibt (kind, [Pfade], Titelbild-Pfad) zurück."""
+    if not d.is_dir():
+        raise Fehler(f"Ordner {d} gibt es nicht")
+    if (d / "reel.mp4").exists():
+        publish.check_reel(d / "reel.mp4")
+        c = d / "titelbild.jpg"
+        return "reel", [d / "reel.mp4"], publish.to_jpeg(c, tmp, check_aspect=False)[0] if c.exists() else None
+    imgs = sorted((p for p in d.glob("*.jpg") if p.stem.isdigit()), key=lambda p: int(p.stem))
+    if not 1 <= len(imgs) <= 10:
+        raise Fehler(f"{d.name}: {len(imgs)} Bilder gefunden (1.jpg, 2.jpg …), nötig sind 1 bis 10")
+    return "karussell", [publish.to_jpeg(p, tmp)[0] for p in imgs], None
+
+
+def cmd_add(slot, at, targets, force=False, ordner=None):
     rest = Rest()
     off = rest.call("GET", TABLE, params={"slot": f"eq.{slot}", "status": "in.(pending,running,done)", "select": "id,status,publish_at"})
     if off and not force:
         raise Fehler(f"{slot} ist schon in der Warteschlange ({off[0]['status']}, {utc_to_zurich(off[0]['publish_at'])}). "
                      f"Mit `cancel {slot}` stornieren oder --force.")
-    caption = publish.read_caption(slot)
+    caption = read_folder_caption(ordner) if ordner else publish.read_caption(slot)
     tmp = Path(tempfile.mkdtemp(prefix="zr-queue-"))
-    kind, files, cover = prepare(slot, tmp)
+    kind, files, cover = prepare_folder(ordner, tmp) if ordner else prepare(slot, tmp)
     when = zurich_to_utc(at)
     if datetime.datetime.fromisoformat(when.replace("Z", "+00:00")) < datetime.datetime.now(datetime.timezone.utc):
         print(f"  Hinweis: {at} liegt in der Vergangenheit, der Post geht beim nächsten Lauf (innerhalb von ca. 10 Minuten) raus.")
@@ -264,12 +297,29 @@ def publish_row(row, token, res):
     return res
 
 
+def pruefe_konto():
+    """Bricht ab, wenn IG_USER_ID oder FB_PAGE_ID nicht zu @mpfilms.studio gehören (z. B. ID eines anderen Kanals)."""
+    name = publish.graph("GET", ENV["IG_USER_ID"], ENV["META_SYSTEM_TOKEN"], fields="username").get("username")
+    if name != KONTO:
+        raise Fehler(f"Die Zugangsdaten gehören zu @{name}, nicht zu @{KONTO}. Nichts veröffentlicht.")
+    seite = publish.graph("GET", ENV["FB_PAGE_ID"], ENV["META_SYSTEM_TOKEN"], fields="instagram_business_account")
+    if (seite.get("instagram_business_account") or {}).get("id") != ENV["IG_USER_ID"]:
+        raise Fehler(f"Die Facebook-Seite ist nicht mit @{KONTO} verknüpft. Nichts veröffentlicht.")
+
+
 def cmd_run(now=None):
+    fehlt = [k for k in ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_BUCKET", "IG_USER_ID", "FB_PAGE_ID",
+                         "META_SYSTEM_TOKEN") if not ENV.get(k)]
+    if fehlt:  # noch nicht eingerichtet: grün beenden, damit GitHub keine Fehler-Mail schickt
+        print("Noch nicht eingerichtet, nichts veröffentlicht. Es fehlt: " + ", ".join(fehlt))
+        return 0
     rest = Rest()
     now = now or now_iso()
     due = rest.call("GET", TABLE, params={"status": "eq.pending", "publish_at": f"lte.{now}", "select": "*",
                                           "order": "publish_at.asc"}) or []
     print(f"{len(due)} fällige(r) Eintrag/Einträge.")
+    if due:
+        pruefe_konto()
     problems = 0
     # Hängengebliebene Einträge (Lauf abgebrochen): nie blind wiederholen, es ist unklar, ob schon gepostet wurde
     grenze = (datetime.datetime.fromisoformat(now.replace("Z", "+00:00")) - datetime.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -320,6 +370,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("add"); p.add_argument("slot"); p.add_argument("--at", required=True, help='"JJJJ-MM-TT HH:MM" Zürcher Zeit')
     p.add_argument("--nur", choices=["ig", "fb"], help="nur ein Ziel"); p.add_argument("--force", action="store_true")
+    p = sub.add_parser("add-ordner"); p.add_argument("ordner"); p.add_argument("--at", required=True, help='"JJJJ-MM-TT HH:MM" Zürcher Zeit')
+    p.add_argument("--nur", choices=["ig", "fb"]); p.add_argument("--force", action="store_true")
     p = sub.add_parser("add-tag"); p.add_argument("datum"); p.add_argument("--nur", choices=["ig", "fb"]); p.add_argument("--force", action="store_true")
     sub.add_parser("status")
     p = sub.add_parser("cancel"); p.add_argument("slot")
@@ -328,6 +380,9 @@ def main():
     tg = lambda: [a.nur] if getattr(a, "nur", None) else ["ig", "fb"]
     if a.cmd == "add":
         cmd_add(a.slot, a.at, tg(), a.force)
+    elif a.cmd == "add-ordner":
+        o = Path(a.ordner).resolve()
+        cmd_add(o.name, a.at, tg(), a.force, ordner=o)
     elif a.cmd == "add-tag":
         sys.exit(cmd_add_tag(a.datum, tg(), a.force))
     elif a.cmd == "status":
