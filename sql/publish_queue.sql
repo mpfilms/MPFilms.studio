@@ -1,5 +1,8 @@
+-- @mpfilms.studio: eigene Namen (mpfilms_…), damit nichts mit der Warteschlange eines anderen Kanals
+-- im selben Supabase-Projekt zusammenstösst.
+--
 -- Warteschlange für die automatische Veröffentlichung (einmal im Supabase SQL Editor ausführen)
-create table if not exists public.publish_queue (
+create table if not exists public.mpfilms_publish_queue (
   id          bigint generated always as identity primary key,
   slot        text        not null,
   kind        text        not null check (kind in ('karussell','reel','story-videos','story-bilder')),
@@ -16,7 +19,7 @@ create table if not exists public.publish_queue (
   created_at  timestamptz not null default now(),
   updated_at  timestamptz not null default now()
 );
-create unique index if not exists publish_queue_slot_offen
-  on public.publish_queue (slot) where status in ('pending','running');
+create unique index if not exists mpfilms_publish_queue_slot_offen
+  on public.mpfilms_publish_queue (slot) where status in ('pending','running');
 -- Zeilen-Sicherheit an, ohne Regeln: nur der geheime Schlüssel (secret key) kommt an die Tabelle, der öffentliche nicht.
-alter table public.publish_queue enable row level security;
+alter table public.mpfilms_publish_queue enable row level security;

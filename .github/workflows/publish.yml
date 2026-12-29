@@ -1,5 +1,5 @@
 name: publish
-# Veröffentlicht fällige Posts aus der Supabase-Warteschlange (publish_queue) auf Instagram und Facebook.
+# Veröffentlicht fällige Posts aus der Supabase-Warteschlange (mpfilms_publish_queue) auf Instagram und Facebook.
 # Läuft alle 10 Minuten (GitHub startet geplante Läufe teils einige Minuten später) und per Knopf „Run workflow“.
 on:
   schedule:
